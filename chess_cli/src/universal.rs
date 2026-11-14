@@ -35,7 +35,6 @@ struct Aligned<T>(T);
 #[unsafe(export_name = "lucky_nnue_network")]
 static NETWORK: Aligned<[u8; network_bytes!().len()]> = Aligned(*network_bytes!());
 
-/// AMD Excavator (family 15h), Zen 1/2 (family 17h) and Hygon Dhyana (Zen 1, family 18h)
 fn has_slow_pext() -> bool {
     use std::arch::x86_64::__cpuid;
 
@@ -55,11 +54,27 @@ fn has_slow_pext() -> bool {
 }
 
 fn select_slice() -> Option<&'static str> {
-    let v2 = has!("cmpxchg16b") && has!("popcnt") && has!("sse3") && has!("ssse3")
-        && has!("sse4.1") && has!("sse4.2");
-    let v3 = v2 && has!("avx") && has!("avx2") && has!("bmi1") && has!("bmi2") && has!("f16c")
-        && has!("fma") && has!("lzcnt") && has!("movbe") && has!("xsave");
-    let v4 = v3 && has!("avx512f") && has!("avx512bw") && has!("avx512cd") && has!("avx512dq")
+    let v2 = has!("cmpxchg16b")
+        && has!("popcnt")
+        && has!("sse3")
+        && has!("ssse3")
+        && has!("sse4.1")
+        && has!("sse4.2");
+    let v3 = v2
+        && has!("avx")
+        && has!("avx2")
+        && has!("bmi1")
+        && has!("bmi2")
+        && has!("f16c")
+        && has!("fma")
+        && has!("lzcnt")
+        && has!("movbe")
+        && has!("xsave");
+    let v4 = v3
+        && has!("avx512f")
+        && has!("avx512bw")
+        && has!("avx512cd")
+        && has!("avx512dq")
         && has!("avx512vl");
 
     match () {
@@ -82,7 +97,10 @@ pub fn main() {
     };
     let Some(&(_, entry)) = SLICES.iter().find(|(n, _)| *n == name) else {
         let names: Vec<_> = SLICES.iter().map(|(n, _)| *n).collect();
-        eprintln!("Unknown build '{name}', available: auto, {}", names.join(", "));
+        eprintln!(
+            "Unknown build '{name}', available: auto, {}",
+            names.join(", ")
+        );
         std::process::exit(1);
     };
 

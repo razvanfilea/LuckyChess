@@ -49,4 +49,3 @@ unsafe impl Allocator for LargePages {
         unsafe { Global.deallocate(ptr, layout) }
     }
 }
-
