@@ -52,6 +52,7 @@ pub struct Searcher {
     pv_table: [[Move; MAX_PLY as usize]; MAX_PLY as usize],
     history: HistoryTable,
     cont_history: ContinuationHistoryTable,
+    corr_history: CorrectionHistory,
 }
 
 impl Searcher {
@@ -74,6 +75,7 @@ impl Searcher {
             pv_table: [[Move::default(); MAX_PLY as usize]; MAX_PLY as usize],
             history: HistoryTable::default(),
             cont_history: ContinuationHistoryTable::default(),
+            corr_history: CorrectionHistory::default(),
         });
         searcher.prepare_for_search(board, &[], TimeManager::from_depth(1));
         searcher
@@ -100,6 +102,7 @@ impl Searcher {
     pub fn clear_histories(&mut self) {
         self.history = HistoryTable::default();
         self.cont_history.clear();
+        self.corr_history.clear();
     }
 
     pub fn set_tt(&mut self, tt: Arc<TranspositionTable>) {
@@ -297,6 +300,29 @@ impl Searcher {
         }
     }
 
+    fn update_correction_history(
+        &mut self,
+        best_move: Move,
+        best_score: i16,
+        raw_eval: i16,
+        static_eval: i16,
+        depth: u8,
+        flag: TTFlag,
+    ) {
+        if raw_eval == EVAL_NONE
+            || self.board.in_check()
+            || best_move.is_tactical()
+            || best_score.abs() >= MATE_THRESHOLD
+            || (flag == TTFlag::LowerBound && best_score <= static_eval)
+            || (flag == TTFlag::UpperBound && best_score >= static_eval)
+        {
+            return;
+        }
+        let diff = best_score as i32 - static_eval as i32;
+        self.corr_history.update(&self.board, depth, diff);
+    }
+
+
     #[inline(always)]
     fn store_tt(&self, mov: Move, score: i16, eval: i16, depth: u8, flag: TTFlag, pv: bool) {
         if self.stopped || !self.stack[self.ply()].excluded.is_none() {
@@ -403,18 +429,20 @@ impl Searcher {
             }
         }
         let tt_move = tt_entry.map_or(Move::NONE, |e| e.mov);
-        let static_eval = {
-            let default = if !excluded.is_none() {
-                self.stack[ply].eval
-            } else {
-                EVAL_NONE
-            };
-            let eval = tt_entry.map_or(default, |e| e.eval);
-            if eval == EVAL_NONE && can_prune {
-                self.eval_position()
-            } else {
-                eval
+        let (raw_eval, static_eval) = if !excluded.is_none() && self.stack[ply].eval != EVAL_NONE
+        {
+            (EVAL_NONE, self.stack[ply].eval)
+        } else {
+            let mut raw = tt_entry.map_or(EVAL_NONE, |e| e.eval);
+            if raw == EVAL_NONE && can_prune {
+                raw = self.eval_position();
             }
+            let corrected = if raw == EVAL_NONE || in_check {
+                raw
+            } else {
+                self.corr_history.correct(&self.board, raw)
+            };
+            (raw, corrected)
         };
         self.stack[ply].eval = static_eval;
 
@@ -733,14 +761,17 @@ impl Searcher {
                     self.update_quiet_history(mov, quiets_tried.as_slice(), &conthist_keys, depth);
                 }
 
-                self.store_tt(
-                    mov,
-                    best_score,
-                    static_eval,
-                    depth,
-                    TTFlag::LowerBound,
-                    tt_pv,
-                );
+                if excluded.is_none() {
+                    self.update_correction_history(
+                        mov,
+                        best_score,
+                        raw_eval,
+                        static_eval,
+                        depth,
+                        TTFlag::LowerBound,
+                    );
+                }
+                self.store_tt(mov, best_score, raw_eval, depth, TTFlag::LowerBound, tt_pv);
                 return best_score;
             }
 
@@ -759,7 +790,7 @@ impl Searcher {
             } else {
                 0 // Stalemate
             };
-            self.store_tt(Move::NONE, score, static_eval, depth, TTFlag::Exact, tt_pv);
+            self.store_tt(Move::NONE, score, raw_eval, depth, TTFlag::Exact, tt_pv);
             return score;
         }
 
@@ -768,7 +799,10 @@ impl Searcher {
         } else {
             (TTFlag::Exact, best_move)
         };
-        self.store_tt(mov, best_score, static_eval, depth, flag, tt_pv);
+        if excluded.is_none() {
+            self.update_correction_history(mov, best_score, raw_eval, static_eval, depth, flag);
+        }
+        self.store_tt(mov, best_score, raw_eval, depth, flag, tt_pv);
 
         best_score
     }
@@ -789,7 +823,7 @@ impl Searcher {
         }
 
         // qsearch has no PV nodes of its own; it only carries the stored bit forward
-        let (tt_move, mut static_eval, tt_pv) = match self.tt.probe(self.board.hash(), ply) {
+        let (tt_move, mut raw_eval, tt_pv) = match self.tt.probe(self.board.hash(), ply) {
             Some(entry) => {
                 if let Some(score) = entry.cutoff(0, alpha, beta) {
                     return score;
@@ -802,21 +836,16 @@ impl Searcher {
         let orig_alpha = alpha;
         let in_check = self.board.in_check();
         // Stand-pat: not available while in check, since every evasion must be considered.
+        let mut static_eval = EVAL_NONE;
         let mut best_score = if in_check {
             -INFINITY + ply as i16
         } else {
-            if static_eval == EVAL_NONE {
-                static_eval = self.eval_position();
+            if raw_eval == EVAL_NONE {
+                raw_eval = self.eval_position();
             }
+            static_eval = self.corr_history.correct(&self.board, raw_eval);
             if static_eval >= beta {
-                self.store_tt(
-                    Move::NONE,
-                    static_eval,
-                    static_eval,
-                    0,
-                    TTFlag::LowerBound,
-                    tt_pv,
-                );
+                self.store_tt(Move::NONE, static_eval, raw_eval, 0, TTFlag::LowerBound, tt_pv);
                 return static_eval;
             }
             if static_eval > alpha {
@@ -897,23 +926,16 @@ impl Searcher {
             }
 
             if score >= beta {
-                self.store_tt(mov, best_score, static_eval, 0, TTFlag::LowerBound, tt_pv);
+                self.store_tt(mov, best_score, raw_eval, 0, TTFlag::LowerBound, tt_pv);
                 return best_score;
             }
         }
 
         if best_score <= orig_alpha {
-            self.store_tt(
-                Move::NONE,
-                best_score,
-                static_eval,
-                0,
-                TTFlag::UpperBound,
-                tt_pv,
-            );
+            self.store_tt(Move::NONE, best_score, raw_eval, 0, TTFlag::UpperBound, tt_pv);
         } else if in_check {
             // We can only store as exact if in check, otherwise we didnt even check all moves
-            self.store_tt(best_move, best_score, static_eval, 0, TTFlag::Exact, tt_pv);
+            self.store_tt(best_move, best_score, raw_eval, 0, TTFlag::Exact, tt_pv);
         }
 
         // In check with no legal moves is checkmate; best_score is still -INFINITY here.
