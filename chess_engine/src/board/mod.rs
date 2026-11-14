@@ -30,6 +30,8 @@ pub struct Board {
 #[derive(Clone)]
 struct BoardState {
     hash: u64,
+    pawn_hash: u64,
+    non_pawn_hash: [u64; Color::NB],
     captured_piece: Option<ColoredPiece>,
     castling_rights: CastlingRights,
     en_passant_target_sq: Option<Sq>,
@@ -46,6 +48,8 @@ impl Default for BoardState {
     fn default() -> Self {
         Self {
             hash: 0,
+            pawn_hash: 0,
+            non_pawn_hash: Default::default(),
             captured_piece: None,
             castling_rights: CastlingRights::empty(),
             en_passant_target_sq: None,
@@ -146,6 +150,15 @@ impl Board {
     #[inline(always)]
     pub fn hash(&self) -> u64 {
         self.state().hash
+    }
+
+    #[inline(always)]
+    pub fn pawn_hash(&self) -> u64 {
+        self.state().pawn_hash
+    }
+    #[inline(always)]
+    pub fn non_pawn_hash(&self, color: Color) -> u64 {
+        self.state().non_pawn_hash[color as usize]
     }
 
     #[inline(always)]
@@ -632,8 +645,17 @@ impl Board {
         debug_assert!(self.state_index + 1 < self.state_array.len() as u16);
 
         let prev = self.state();
-        let (hash, castling_rights, en_passant_target_sq, half_move_clock) = (
+        let (
+            hash,
+            pawn_hash,
+            non_pawn_hash,
+            castling_rights,
+            en_passant_target_sq,
+            half_move_clock,
+        ) = (
             prev.hash,
+            prev.pawn_hash,
+            prev.non_pawn_hash,
             prev.castling_rights,
             prev.en_passant_target_sq,
             prev.half_move_clock,
@@ -643,6 +665,8 @@ impl Board {
         let st = self.state_mut();
         // Copied then updated by make_move
         st.hash = hash;
+        st.pawn_hash = pawn_hash;
+        st.non_pawn_hash = non_pawn_hash;
         st.castling_rights = castling_rights;
         st.en_passant_target_sq = en_passant_target_sq;
         st.half_move_clock = half_move_clock;
@@ -732,7 +756,14 @@ impl Board {
         *self.colors_mut(piece.color()) |= bitboard;
         *self.pieces_mut(piece.piece()) |= bitboard;
         if HASH {
-            self.state_mut().hash ^= ZOBRIST_KEYS.piece(sq, piece);
+            let piece_key = ZOBRIST_KEYS.piece(sq, piece);
+            let st = self.state_mut();
+            st.hash ^= piece_key;
+            if piece.piece() == Piece::Pawn {
+                st.pawn_hash ^= piece_key;
+            } else {
+                st.non_pawn_hash[piece.color() as usize] ^= piece_key;
+            }
         }
     }
 
@@ -745,8 +776,14 @@ impl Board {
         *self.colors_mut(piece.color()) ^= move_bb;
         *self.pieces_mut(piece.piece()) ^= move_bb;
         if HASH {
-            self.state_mut().hash ^=
-                ZOBRIST_KEYS.piece(from, piece) ^ ZOBRIST_KEYS.piece(to, piece);
+            let piece_key = ZOBRIST_KEYS.piece(from, piece) ^ ZOBRIST_KEYS.piece(to, piece);
+            let st = self.state_mut();
+            st.hash ^= piece_key;
+            if piece.piece() == Piece::Pawn {
+                st.pawn_hash ^= piece_key;
+            } else {
+                st.non_pawn_hash[piece.color() as usize] ^= piece_key;
+            }
         }
 
         piece
@@ -759,7 +796,14 @@ impl Board {
         *self.colors_mut(piece.color()) &= !bitboard;
         *self.pieces_mut(piece.piece()) &= !bitboard;
         if HASH {
-            self.state_mut().hash ^= ZOBRIST_KEYS.piece(sq, piece);
+            let piece_key = ZOBRIST_KEYS.piece(sq, piece);
+            let st = self.state_mut();
+            st.hash ^= piece_key;
+            if piece.piece() == Piece::Pawn {
+                st.pawn_hash ^= piece_key;
+            } else {
+                st.non_pawn_hash[piece.color() as usize] ^= piece_key;
+            }
         }
 
         Some(piece)
